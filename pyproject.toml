@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coda-sampling"
+version = "0.1.0"
+description = "Offline learning of conditional sampling schedules for frozen generative models"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+dependencies = ["numpy>=1.26", "torch>=2.2", "filelock>=3.12"]
+
+[project.optional-dependencies]
+image = ["pillow>=10", "diffusers==0.37.0", "transformers>=4.45,<5", "accelerate", "sentencepiece", "protobuf"]
+video = ["av>=12", "diffusers==0.31.0", "transformers==4.45.2", "accelerate", "easydict", "einops", "ftfy", "librosa", "imageio[ffmpeg]", "torchvision", "opencv-python", "sentencepiece"]
+image-score = ["pillow>=10", "transformers==4.36.1", "torchvision", "torchmetrics==1.8.2", "t2v-metrics==1.2"]
+video-score = ["transformers==4.45.2", "peft==0.13.2", "trl==0.8.6", "datasets==3.0.2", "av>=12", "qwen-vl-utils==0.0.14", "decord2==3.4.0", "torchvision"]
+dev = ["pytest>=8", "ruff>=0.12"]
+
+[project.scripts]
+coda = "coda.cli:main"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

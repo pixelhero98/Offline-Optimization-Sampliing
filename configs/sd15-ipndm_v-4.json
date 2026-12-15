@@ -1,0 +1,15 @@
+{
+  "backbone": "sd15",
+  "solver": "ipndm_v",
+  "nfe": 4,
+  "train": 80,
+  "validation": 20,
+  "test": 100,
+  "seeds": [
+    17011,
+    94153
+  ],
+  "steps": 2000,
+  "eta": 0.05,
+  "seed": 3109
+}

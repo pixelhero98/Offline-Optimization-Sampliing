@@ -1,0 +1,15 @@
+{
+  "backbone": "wan21",
+  "solver": "flow_unipc",
+  "nfe": 12,
+  "train": 120,
+  "validation": 30,
+  "test": 100,
+  "seeds": [
+    17011,
+    94153
+  ],
+  "steps": 2000,
+  "eta": 0.05,
+  "seed": 3109
+}
