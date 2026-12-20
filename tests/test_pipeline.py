@@ -46,6 +46,7 @@ def test_profiles():
     for path in configs:
         settings = Settings(**read_json(path))
         assert settings.train == 4 * settings.validation
+        assert settings.selection_eta == 0.05
 
 
 @pytest.mark.parametrize("method", ["family", "mc_w1"])
@@ -129,7 +130,7 @@ def test_fit_cadence_and_replay(tmp_path, monkeypatch):
         return kl, score
 
     monkeypatch.setattr(training, "policy_terms", track_refinement)
-    settings = Settings("sana", "euler", 4, 2, 1, 1, [7], steps=50)
+    settings = Settings("sana", "euler", 4, 2, 1, 1, [7], steps=50, eta=0.2)
     torch.manual_seed(7)
     width = PROFILES["sana"].width
 
@@ -142,9 +143,11 @@ def test_fit_cadence_and_replay(tmp_path, monkeypatch):
     assert refinement_weights == pytest.approx([settings.eta] * 20)
     records = read_json(tmp_path / "policy/history.json")
     assert [r["step"] for r in records] == [30, 40, 50]
-    assert [r["coefficient"] for r in records] == [0, 0.05, 0.05]
+    assert [r["coefficient"] for r in records] == [0, 0.2, 0.2]
     assert all(r["objective"] == 0.05 * r["score"] - r["kl"] for r in records)
     chosen = read_json(tmp_path / "selected.json")
+    assert chosen["training_eta"] == 0.2
+    assert chosen["objective_weight"] == 0.05
     assert chosen["policy_schedule"] == "bc60_fixed_eta40"
     assert chosen["policy"] == max(records, key=lambda r: r["objective"])
     saved = torch.load(tmp_path / "surrogate.pt", weights_only=True)
@@ -155,3 +158,45 @@ def test_fit_cadence_and_replay(tmp_path, monkeypatch):
     inputs = (np.zeros(2304), torch.randn(1, 32, 16, 16), "euler", 4)
     for a, b in zip(policy(*inputs), replay(*inputs), strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def test_fixed_validation_weight_across_refinement_strengths(tmp_path, monkeypatch):
+    from coda import training
+
+    # Hold observed validation terms fixed. A weight above 0.1 would favor refinement.
+    original = training.policy_terms
+
+    def terms(*args):
+        if torch.is_grad_enabled():
+            return original(*args)
+        kl, score = next(validation)
+        return torch.tensor(kl), torch.tensor(score)
+
+    monkeypatch.setattr(training, "policy_terms", terms)
+    torch.manual_seed(7)
+    width = PROFILES["sana"].width
+    data = training.Table(
+        torch.randn(3, width), torch.randn(3, 8, 64).softmax(-1), torch.randn(3, 8)
+    )
+    val = training.Table(
+        torch.randn(1, width), torch.randn(1, 8, 64).softmax(-1), torch.randn(1, 8)
+    )
+    for i, (eta, options, expected_step) in enumerate(
+        [(0.01, {}, 3), (0.2, {}, 3), (0.2, {"selection_eta": 0.2}, 5), (0.0, {}, 5)]
+    ):
+        validation = iter([(0.01, 1.0), (0.11, 2.0)])
+        settings = Settings("sana", "euler", 4, 3, 1, 1, [7], steps=5, eta=eta, **options)
+        folder = tmp_path / str(i)
+        training.fit(data, val, settings, folder, manifest="panel", evidence="offline")
+        chosen = read_json(folder / "selected.json")
+        weight = options.get("selection_eta", 0.05)
+        assert chosen["objective_weight"] == weight
+        assert chosen["bc"]["objective"] == pytest.approx(weight - 0.01)
+        assert chosen["policy"]["step"] == expected_step
+        assert chosen["used_bc"] == (weight == 0.05)
+
+
+@pytest.mark.parametrize("weight", [-0.01, float("inf"), float("nan")])
+def test_invalid_selection_weight(weight):
+    with pytest.raises(ValueError, match="selection_eta"):
+        Settings("sana", "euler", 4, 2, 1, 1, [7], selection_eta=weight)

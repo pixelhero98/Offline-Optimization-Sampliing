@@ -26,7 +26,7 @@ The surrogate and policy use the same [dimension-matched average pooling](docs/w
 
 Both networks use two pre-normalized Transformer layers, width 128, four attention heads and a 256-wide feed-forward block. The supplied configurations use 2,000 steps per network. The policy learns the anchor by behavior cloning (BC) for 1,200 steps (60%), then refines for 800 steps (40%) at fixed `eta = 0.05`.
 
-Selection starts with the BC checkpoint. Every 10 steps through step 2,000, CODA evaluates the same validation objective, `0.05 × mean normalized surrogate score − mean forward KL`. Only a strict improvement replaces the current best checkpoint. If no refinement improves on BC, CODA deploys BC.
+CODA scores the BC checkpoint and every subsequent 10th step using `selection_eta × mean normalized surrogate score − mean forward KL`. The selection weight defaults to 0.05 independently of training `eta`. When comparing different refinement strengths, vary `eta` and keep `selection_eta` fixed. Only a strict improvement replaces the current best checkpoint.
 
 ## Experiments
 

@@ -218,14 +218,14 @@ def fit(
         if step < bc_step:
             return []
         kl, score = policy_terms(policy, teacher, val_targets)
-        # Compare BC and refinement at the same validation weight.
+        # Keep BC and all refinement runs on the same scale when sweeping training eta.
         return [
             dict(
                 step=step,
                 kl=kl.item(),
                 score=score.item(),
                 coefficient=0.0 if step == bc_step else settings.eta,
-                objective=settings.eta * score.item() - kl.item(),
+                objective=settings.selection_eta * score.item() - kl.item(),
             )
         ]
 
@@ -261,7 +261,8 @@ def fit(
             policy=selected,
             policy_schedule=binding["policy_schedule"],
             bc=history[0],
-            objective_weight=settings.eta,
+            training_eta=settings.eta,
+            objective_weight=settings.selection_eta,
             gain_over_bc=selected["objective"] - history[0]["objective"],
             used_bc=selected["step"] == bc_step,
             reward_scale=reward_scale,

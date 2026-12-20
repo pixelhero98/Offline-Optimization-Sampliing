@@ -147,9 +147,13 @@ The surrogate receives a token for each density bin with its log mass, center an
 
 ## Validation and checkpoint selection
 
-The first 60% of policy updates minimize forward KL to clone the anchor. The remaining 40% use the full configured `eta` from the first refinement update. CODA evaluates the BC checkpoint at step 1,200 and 80 refinement checkpoints from 1,210 to 2,000. The validation objective is `eta × mean normalized critic score − mean KL(anchor || policy)` at every checkpoint, including BC. The highest objective wins and ties favor the earlier checkpoint. BC is retained unless a refinement strictly improves it. For shorter runs the BC boundary and final step are always included. Setting `eta` to zero trains a BC policy for the full run.
+The first 60% of policy updates minimize forward KL to clone the anchor. The remaining 40% use the full configured `eta` from the first refinement update. Setting `eta` to zero trains a BC policy for the full run.
 
-Inspect `fit/policy/history.json` for the validation scores, KLs and objectives. The selected checkpoint, BC baseline, objective weight, gain over BC and `used_bc` flag are in `fit/selected.json`.
+CODA evaluates the BC checkpoint at step 1,200 and 80 refinement checkpoints from 1,210 to 2,000. Shorter runs also include the BC boundary and final step. Every checkpoint uses the objective `selection_eta × mean normalized surrogate score − mean KL(anchor || policy)`. The highest objective wins and ties favor the earlier checkpoint. BC is retained unless a refinement strictly improves it.
+
+The validation weight `selection_eta` defaults to 0.05 independently of `eta`. For a sweep, use the same validation groups, frozen surrogate and selection weight for every run. For example, setting `eta` to 0.2 while leaving `selection_eta` at 0.05 weights the score by 0.2 in refinement and by 0.05 in validation, including for BC.
+
+In `fit/policy/history.json`, `coefficient` records the training weight at that step and `objective` records the validation criterion. The selected checkpoint, BC baseline, `training_eta`, validation `objective_weight`, gain over BC and `used_bc` flag are in `fit/selected.json`.
 
 ## Artifacts and recovery
 

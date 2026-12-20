@@ -58,6 +58,7 @@ class Settings:
     steps: int = 2000
     eta: float = 0.05
     seed: int = 3109
+    selection_eta: float = 0.05
 
     def __post_init__(self):
         if self.backbone not in PROFILES or self.solver not in PROFILES[self.backbone].solvers:
@@ -73,8 +74,10 @@ class Settings:
             or len(set(self.seeds)) != len(self.seeds)
         ):
             raise ValueError("Use distinct integer replicate seeds")
-        if not np.isfinite(self.eta) or self.eta < 0:
-            raise ValueError("Refinement coefficient must be nonnegative")
+        for name in ("eta", "selection_eta"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
 
     @property
     def video(self):
