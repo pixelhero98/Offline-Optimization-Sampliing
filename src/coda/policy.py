@@ -18,18 +18,18 @@ class CODAPolicy:
         """Load a selected policy and its training-only feature normalization."""
         data = torch.load(path, map_location=device, weights_only=True)
         mean, scale = data["mean"], data["scale"]
-        matching = [name for name, profile in PROFILES.items() if profile.width == mean.numel()]
-        if len(matching) != 1 or mean.ndim != 1 or scale.shape != mean.shape:
-            raise ValueError("Unrecognized policy conditioning dimensions")
-        backbone = matching[0]
-        solver = data.get(
-            "solver", data.get("cell", {}).get("solver", PROFILES[backbone].solvers[0])
-        )
-        if data.get("backbone", backbone) != backbone or solver not in PROFILES[backbone].solvers:
+        backbone, solver = data["backbone"], data["solver"]
+        profile = PROFILES[backbone]
+        if (
+            solver not in profile.solvers
+            or mean.shape != (profile.width,)
+            or scale.shape != mean.shape
+        ):
             raise ValueError("Checkpoint metadata disagrees with conditioning")
         if not (torch.isfinite(mean).all() and torch.isfinite(scale).all() and (scale > 0).all()):
             raise ValueError("Invalid normalization")
-        net = DeterministicPolicy(ModelConfig(len(mean))).to(device)
+        config = ModelConfig(profile.width)
+        net = DeterministicPolicy(config).to(device)
         net.load_state_dict(data["state"])
         return cls(net, mean, scale, backbone, solver)
 

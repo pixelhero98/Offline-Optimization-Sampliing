@@ -11,7 +11,7 @@ from .data import atomic, read_json, save, sha
 from .density import decode
 from .objectives import loo
 from .policy import CODAPolicy
-from .references import STRATA, reference_group
+from .references import reference_group, reference_names
 from .rewards import scorer
 from .training import Table, fit
 
@@ -65,11 +65,13 @@ def collect(run, assets_path, test=False, *, device="cuda"):
             with atomic(feature_path) as temp:
                 np.save(temp, condition)
         condition_hash = sha(feature_path)
-        masses = reference_group(run.manifest["pool"], row["refs"], settings.nfe)
         if test:
             predicted, _ = policy.allocation(text, noise, settings.solver, settings.nfe)
-            masses = (masses[0], predicted)
-        for method, mass in zip(TEST_METHODS if test else STRATA, masses, strict=True):
+            masses = (np.asarray(run.manifest["pool"]["uniform"][0]), predicted)
+        else:
+            masses = reference_group(run.manifest["pool"], row["refs"], settings.nfe)
+        methods = TEST_METHODS if test else reference_names(run.manifest["pool"])
+        for method, mass in zip(methods, masses, strict=True):
             grid = decode(mass, settings.nfe)
             identity = dict(
                 **binding,
@@ -116,7 +118,8 @@ def receipts(run, row, seed, folder, policy_hash):
     test = row["split"] == "test"
     records = []
     condition_hash = sha(folder / "condition.npy")
-    for method in TEST_METHODS if test else STRATA:
+    methods = TEST_METHODS if test else reference_names(run.manifest["pool"])
+    for method in methods:
         record = read_json(folder / (method + ".json"))
         identity = record["identity"]
         expected = dict(
@@ -143,7 +146,7 @@ def receipts(run, row, seed, folder, policy_hash):
         records.append(record)
     if len({r["identity"]["x0_sha256"] for r in records}) != 1:
         raise ValueError("Group contains unpaired starting latents")
-    if not test and len({tuple(r["trace"]["model_times"]) for r in records}) != len(STRATA):
+    if not test and len({tuple(r["trace"]["model_times"]) for r in records}) != len(methods):
         raise ValueError("Duplicate executed reference grids")
     return records
 
@@ -168,7 +171,7 @@ def score(run, assets_path, test=False):
         if not test:
             rewards = np.array([m[run.settings.reward] for m in metrics])
             advantages = loo(rewards)
-            if len(rewards) != len(STRATA) or not np.isclose(advantages.sum(), 0, atol=1e-9):
+            if len(rewards) != len(records) or not np.isclose(advantages.sum(), 0, atol=1e-9):
                 raise ValueError("Incomplete group or invalid advantages")
             result["advantages"] = advantages.tolist()
         save(target, result)
@@ -201,14 +204,15 @@ def train(run, device):
         digest.update(sha(folder / "condition.npy").encode())
         masses = [r["identity"]["mass"] for r in records]
         rewards = [r["metrics"][run.settings.reward] for r in records]
-        groups[row["split"]].append((np.load(folder / "condition.npy"), masses, rewards))
+        groups[row["split"]].append((folder / "condition.npy", masses, rewards))
 
     def table(rows):
+        paths, masses, rewards = zip(*rows, strict=True)
+        conditions = np.stack([np.load(path) for path in paths])
         return Table(
-            *(
-                torch.as_tensor(np.array(col), device=device, dtype=torch.float32)
-                for col in zip(*rows, strict=True)
-            )
+            torch.as_tensor(conditions, device=device, dtype=torch.float32),
+            torch.as_tensor(np.asarray(masses), device=device, dtype=torch.float32),
+            torch.as_tensor(np.asarray(rewards), device=device, dtype=torch.float32),
         )
 
     return fit(

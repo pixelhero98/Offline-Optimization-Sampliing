@@ -1,5 +1,6 @@
 """Two-stage offline training with validation-only checkpoint selection."""
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,13 +8,12 @@ import torch
 
 from .conditioning import PROFILES
 from .data import Settings, atomic, read_json, save, sha
-from .networks import DeterministicPolicy, ModelConfig, UtilitySurrogate
+from .networks import DeterministicPolicy, ModelConfig, UtilitySurrogate, density_kl
 from .objectives import (
     anchors,
     loo,
     mixture_regret,
     policy_terms,
-    predict_references,
     surrogate_loss,
 )
 from .policy import CODAPolicy
@@ -43,21 +43,35 @@ class Table:
             raise ValueError("Expected positive normalized density masses")
 
 
-def normalization(train):
+def normalization(train, profile):
+    """Fold branch balancing into the saved training scales for exact deployment replay."""
     mean = train.conditions.mean(0)
     scale = train.conditions.std(0, unbiased=False)
     reward_scale = loo(train.rewards).std(unbiased=False).item()
     if reward_scale <= 0:
         raise ValueError("Degenerate training reward")
-    return mean, torch.where(scale < 1e-6, 1.0, scale), reward_scale
+    scale = torch.where(scale < 1e-6, 1.0, scale)
+    # Divide each standardized block by sqrt(width), then restore the shared input scale.
+    text, noise = profile.text_dim, profile.noise_dim
+    average = (text + noise) / 2
+    scale[:text] *= math.sqrt(text / average)
+    scale[text : text + noise] *= math.sqrt(noise / average)
+    return mean, scale, reward_scale
 
 
 def select_policy(history):
-    limit = min(item["kl"] for item in history) * 1.15
-    return min(
-        (item for item in history if item["kl"] <= limit),
-        key=lambda item: (-item["score"], item["step"]),
-    )
+    """Compare BC and subsequent checkpoints using the same validation objective."""
+    if not history or history[0]["coefficient"] != 0:
+        raise ValueError("Missing BC checkpoint")
+    if any(not math.isfinite(row["objective"]) for row in history):
+        raise ValueError("Nonfinite validation objective")
+    # History is chronological. Only strict improvement replaces the incumbent.
+    return max(history, key=lambda row: row["objective"])
+
+
+def bc_steps(steps, eta):
+    """End the KL-only phase at 60% of the policy updates."""
+    return max(1, 3 * steps // 5) if eta else steps
 
 
 def write_weights(path, value):
@@ -65,7 +79,7 @@ def write_weights(path, value):
         torch.save(value, temp)
 
 
-def optimize(folder, model, steps, loss, validate, interval):
+def optimize(folder, model, steps, loss, validate, interval, *, extra_step=None):
     """Resume from the last complete update, including the matching random streams."""
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     device = next(model.parameters()).device
@@ -89,7 +103,7 @@ def optimize(folder, model, steps, loss, validate, interval):
             raise ValueError(f"Nonfinite objective at step {step}")
         value.backward()
         optimizer.step()
-        if step % interval == 0 or step == steps:
+        if step % interval == 0 or step == steps or step == extra_step:
             model.eval()
             with torch.no_grad():
                 entries = validate(step)
@@ -127,15 +141,22 @@ def fit(
     evidence: str,
 ):
     """Fit on complete groups. Each input table has shape [groups, references] for rewards."""
-    width = PROFILES[settings.backbone].width
-    for table in (train, validation):
-        table.validate(width)
+    profile = PROFILES[settings.backbone]
     device = train.conditions.device
-    binding = dict(
-        manifest=manifest, evidence=evidence, device=device.type, settings=vars(settings)
-    )
     protocol = folder / "protocol.json"
-    if protocol.exists() and read_json(protocol) != binding:
+    previous = read_json(protocol) if protocol.exists() else None
+    train.validate(profile.width)
+    validation.validate(profile.width)
+    config = ModelConfig(profile.width)
+    binding = dict(
+        manifest=manifest,
+        evidence=evidence,
+        device=device.type,
+        settings=vars(settings),
+        policy_selection="validation_objective",
+        policy_schedule="bc60_fixed_eta40",
+    )
+    if previous is not None and previous != binding:
         raise ValueError("Training evidence or settings changed on resume")
     if (folder / "selected.json").exists():
         selected = read_json(folder / "selected.json")
@@ -144,22 +165,19 @@ def fit(
                 raise ValueError(f"Selected {role} checkpoint changed")
         return CODAPolicy.from_pretrained(folder / "policy.pt", device)
     save(protocol, binding)
-    mean, scale, reward_scale = normalization(train)
-    x = (train.conditions - mean) / scale
-    vx = (validation.conditions - mean) / scale
+    mean, scale, reward_scale = normalization(train, profile)
+    x = (train.conditions - mean).div_(scale)
+    vx = (validation.conditions - mean).div_(scale)
     advantages = loo(train.rewards) / reward_scale
     torch.manual_seed(settings.seed)
-    config = ModelConfig(width)
     teacher = UtilitySurrogate(config).to(device)
 
     def teacher_loss(step):
         index = torch.randperm(len(x), device=device)[:64]
-        return surrogate_loss(
-            predict_references(teacher, x[index], train.masses[index]), advantages[index]
-        )
+        return surrogate_loss(teacher(x[index], train.masses[index]), advantages[index])
 
     def teacher_validation(step):
-        raw = predict_references(teacher, vx, validation.masses) * reward_scale
+        raw = teacher(vx, validation.masses) * reward_scale
         return [
             dict(step=step, temperature=t, regret=mixture_regret(raw, validation.rewards, t))
             for t in (0.05, 0.1, 0.5)
@@ -172,7 +190,14 @@ def fit(
     teacher.requires_grad_(False)
     write_weights(
         folder / "surrogate.pt",
-        dict(state=teacher.state_dict(), mean=mean, scale=scale, reward_scale=reward_scale),
+        dict(
+            state=teacher.state_dict(),
+            mean=mean,
+            scale=scale,
+            reward_scale=reward_scale,
+            backbone=settings.backbone,
+            nfe=settings.nfe,
+        ),
     )
     save(teacher_dir / "history.json", history)
 
@@ -180,23 +205,35 @@ def fit(
     val_targets = anchors(teacher, vx, validation.masses, reward_scale, chosen["temperature"])
     torch.manual_seed(settings.seed + 1)
     policy = DeterministicPolicy(config).to(device)
-
-    def coefficient(step):
-        return settings.eta * max(0.0, (step - 0.6 * settings.steps) / (0.4 * settings.steps))
+    bc_step = bc_steps(settings.steps, settings.eta)
 
     def policy_loss(step):
+        if step <= bc_step:
+            conditions, anchor = train_targets[:2]
+            return density_kl(anchor, policy(conditions)).mean()
         kl, score = policy_terms(policy, teacher, train_targets)
-        return kl - coefficient(step) * score
+        return kl - settings.eta * score
 
     def policy_validation(step):
-        if settings.eta > 0 and coefficient(step) == 0:
+        if step < bc_step:
             return []
         kl, score = policy_terms(policy, teacher, val_targets)
-        return [dict(step=step, kl=kl.item(), score=score.item(), coefficient=coefficient(step))]
+        # Compare BC and refinement at the same validation weight.
+        return [
+            dict(
+                step=step,
+                kl=kl.item(),
+                score=score.item(),
+                coefficient=0.0 if step == bc_step else settings.eta,
+                objective=settings.eta * score.item() - kl.item(),
+            )
+        ]
 
     policy_dir = folder / "policy"
-    history = optimize(policy_dir, policy, settings.steps, policy_loss, policy_validation, 10)
-    selected = select_policy(history) if settings.eta else min(history, key=lambda h: h["kl"])
+    history = optimize(
+        policy_dir, policy, settings.steps, policy_loss, policy_validation, 10, extra_step=bc_step
+    )
+    selected = select_policy(history)
     restore(policy_dir, policy, selected)
     save(policy_dir / "history.json", history)
     artifact = folder / "policy.pt"
@@ -222,6 +259,11 @@ def fit(
             surrogate_sha256=sha(folder / "surrogate.pt"),
             surrogate=chosen,
             policy=selected,
+            policy_schedule=binding["policy_schedule"],
+            bc=history[0],
+            objective_weight=settings.eta,
+            gain_over_bc=selected["objective"] - history[0]["objective"],
+            used_bc=selected["step"] == bc_step,
             reward_scale=reward_scale,
         ),
     )

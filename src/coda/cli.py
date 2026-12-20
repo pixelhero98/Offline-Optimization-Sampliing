@@ -9,6 +9,7 @@ from filelock import FileLock, Timeout
 from .collection import collect, score, train
 from .data import Run, prepare
 from .evaluation import evaluate_vbench, report
+from .references import METHODS
 
 
 def main():
@@ -27,6 +28,11 @@ def main():
         if name == "prepare":
             command.add_argument("--config", type=Path, required=True)
             command.add_argument("--prompts", type=Path, required=True)
+            command.add_argument(
+                "--reference-method",
+                choices=METHODS,
+                help="Override the reference design for a new run (default: family)",
+            )
         if name in ("collect", "score"):
             command.add_argument("--assets", type=Path, required=True)
             command.add_argument(
@@ -45,7 +51,7 @@ def main():
 
 def execute(args, parser):
     if args.stage == "prepare":
-        prepare(args.run, args.config, args.prompts)
+        prepare(args.run, args.config, args.prompts, reference_method=args.reference_method)
         return
     run = Run(args.run)
     if args.stage == "collect":

@@ -1,6 +1,7 @@
-"""Frozen text, actual initial noise and integration-budget features."""
+"""Native text, dimension-matched pooling of the starting latent and solver metadata."""
 
 from dataclasses import dataclass
+from math import prod, sqrt
 
 import numpy as np
 from torch.nn import functional as F
@@ -14,9 +15,22 @@ class Profile:
     video: bool = False
 
     @property
+    def pooled_shape(self):
+        """Keep all channels and choose a grid close to the native text width."""
+        channels, *axes = self.latent_shape if self.video else self.latent_shape[1:]
+        frames = min(4, axes[0]) if self.video else 1
+        side = round(sqrt(self.text_dim / (channels * frames)))
+        if self.video:
+            return channels, frames, side, side
+        return channels, side, side
+
+    @property
+    def noise_dim(self):
+        return prod(self.pooled_shape)
+
+    @property
     def width(self):
-        channels = self.latent_shape[0 if self.video else 1]
-        return self.text_dim + (64 if self.video else 16) * channels + 3
+        return self.text_dim + self.noise_dim + len(self.solvers) + 1
 
 
 PROFILES = {
@@ -29,6 +43,7 @@ PROFILES = {
 
 
 def features(backbone, text_embedding, x0, solver, nfe):
+    """Extract the same unstandardized vector for collection and deployment."""
     profile = PROFILES[backbone]
     if solver not in profile.solvers or type(nfe) is not int or nfe < 1:
         raise ValueError("Invalid solver or NFE for the specified backbone")
@@ -37,14 +52,10 @@ def features(backbone, text_embedding, x0, solver, nfe):
         raise ValueError(
             f"{backbone} expects text width {profile.text_dim} and latent {profile.latent_shape}"
         )
-    if profile.video:
-        pooled = F.adaptive_avg_pool3d(x0[None].float(), (4, 4, 4))
-    else:
-        pooled = F.adaptive_avg_pool2d(x0.float(), (4, 4))
-    # One solver per fit. Its one-hot feature is 1 and every step consumes one NFE.
-    result = np.concatenate(
-        [text, pooled.detach().cpu().numpy().ravel(), [1.0, np.log1p(nfe), np.log1p(nfe)]]
-    ).astype("float32")
+    pool = F.adaptive_avg_pool3d if profile.video else F.adaptive_avg_pool2d
+    latent = pool(x0.detach().float(), profile.pooled_shape[1:])
+    metadata = [solver == name for name in profile.solvers] + [np.log1p(nfe)]
+    result = np.concatenate((text, latent.cpu().numpy().ravel(), metadata), dtype=np.float32)
     if not np.isfinite(result).all():
         raise ValueError("Nonfinite conditioning")
     return result

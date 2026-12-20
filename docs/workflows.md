@@ -27,6 +27,34 @@ For video, use `vbench/VBench_full_info.json` from the VBench source. CODA prese
 
 The manifest records the input file hash, selected prompts, reference pool and per-prompt assignments. Replicate seeds are derived from the CODA prompt identifier and each configured base seed. Save the manifest with the results. The same policy can replay a supplied embedding and latent independently of how the prompt panel was selected.
 
+## Reference design
+
+**Family sampling** is the default. Each group includes uniform and one density from each of seven families. These cover mild and strong early or late allocation, U-shaped, mid-peaked and asymmetric allocation. CODA integrates focal profiles and their mixtures into 64 bin masses, then uses farthest-point selection in 1-Wasserstein distance to retain 16 members per family. Members rotate across prompts. Both seeds of a prompt use the same densities. On the test split, CODA compares uniform with the selected policy.
+
+**Unconstrained expected W₁** is available with `coda prepare --reference-method mc_w1`. For K solver steps, each target grid uses K − 1 distinct interior edges drawn uniformly from the 63 available edges. Each interval carries mass 1/K, spread evenly over its bins. Uniform is included separately, even if K does not divide 64.
+
+The default budgets are 32,768 target draws and 16,384 distinct nonuniform candidates, sampled with independent random streams. Starting from uniform, each greedy step adds the candidate with the largest reduction in mean distance to the nearest retained density. Distance is the integral of the absolute difference of the two piecewise-linear quantile functions. Selection uses no rewards.
+
+The default design partitions the selected alternatives into up to 16 sets of seven, each paired with uniform. It improves coverage within sets by matching one column at a time and cycles sets across prompts. Validation recombines alternatives when at least two sets and three references per set are available.
+
+To override the defaults, add a `references` object to the run configuration. This example uses four sets shared by 20 training prompts each for an 80-prompt panel.
+
+```json
+{
+  "references": {
+    "method": "mc_w1",
+    "targets": 32768,
+    "candidates": 16384,
+    "menus": 4,
+    "count": 8
+  }
+}
+```
+
+The number of possible grids is `choose(63, K − 1)`. When that population fits the target budget, the expectation uses all grids. The candidate pool is capped at the available distinct nonuniform grids. The number of sets is bounded by the number of training prompts and the number of complete sets that fit the pool. If even one set cannot be formed, preparation fails.
+
+For two steps, uniform and every symmetric U-shaped density have the same midpoint. Use `mc_w1` for this case. It has 63 targets and 62 nonuniform alternatives, enough for eight complete sets of seven alternatives plus uniform. The grid method supports 2 through 63 steps.
+
 ## Image assets
 
 A complete `sana.local.json` looks like this.
@@ -98,6 +126,30 @@ For generation, add either [Wan2.1](https://github.com/Wan-Video/Wan2.1/tree/973
 For scoring, put [VideoAlign](https://github.com/KlingAIResearch/VideoAlign/tree/219ab9db64c045e5181a2202d11f686439351292) on `PYTHONPATH` so that `inference.py` is importable. CODA uses the normalized sum of visual quality, motion quality and text alignment.
 
 For `coda vbench` and the video report, put [VBench](https://github.com/Vchitect/VBench/tree/fd18b3d055cb0fc6f066ca90fe2c3c8cbb698490) and its `scripts` directory on `PYTHONPATH`. Stage the official evaluator checkpoints under `VBENCH_CACHE_DIR` and install the dependencies for all 16 dimensions. The report lists each method's total, quality, semantic and dimension scores for the selected subset. Coverage records the number scored and the number requested. Some evaluators, including color, can exclude clips without a qualifying detection.
+
+## Initial noise conditioning
+
+CODA adaptively averages the actual starting Gaussian latent in float32. Let `d` be the native text embedding width and `C` the latent channel count. Keep `t = min(4, T)` temporal cells for a video with T latent frames, or `t = 1` for an image. Pool each spatial axis to `round(sqrt(d / (C × t)))` cells.
+
+| Backbone | Text width | Pooled grid per channel | Noise width |
+|---|---:|---:|---:|
+| SANA | 2,304 | 8 × 8 | 2,048 |
+| SD1.5 | 768 | 14 × 14 | 784 |
+| SD3.5 | 6,144 | 20 × 20 | 6,400 |
+| Wan2.1 | 4,096 | 4 × 8 × 8 | 4,096 |
+| Wan2.2 | 4,096 | 4 × 5 × 5 | 4,800 |
+
+Each `condition.npy` stores the native text vector, flattened pooled noise, a solver indicator and the logarithm of one plus NFE. The media record also stores the hash of the full latent. The generator receives that full tensor.
+
+Training standardizes each coordinate using training groups only. For text and noise, multiply each standardized block of width `w` by `sqrt((text_width + noise_width) / (2 × w))`. This balances expected squared norms while preserving the combined input scale. Both networks use the same normalization. The saved scales include the balancing factors, so deployment performs the same transformation once.
+
+The surrogate receives a token for each density bin with its log mass, center and width. It predicts a scalar utility and stays frozen while the policy refines its bin masses.
+
+## Validation and checkpoint selection
+
+The first 60% of policy updates minimize forward KL to clone the anchor. The remaining 40% use the full configured `eta` from the first refinement update. CODA evaluates the BC checkpoint at step 1,200 and 80 refinement checkpoints from 1,210 to 2,000. The validation objective is `eta × mean normalized critic score − mean KL(anchor || policy)` at every checkpoint, including BC. The highest objective wins and ties favor the earlier checkpoint. BC is retained unless a refinement strictly improves it. For shorter runs the BC boundary and final step are always included. Setting `eta` to zero trains a BC policy for the full run.
+
+Inspect `fit/policy/history.json` for the validation scores, KLs and objectives. The selected checkpoint, BC baseline, objective weight, gain over BC and `used_bc` flag are in `fit/selected.json`.
 
 ## Artifacts and recovery
 

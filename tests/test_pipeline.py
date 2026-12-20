@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from coda import CODAPolicy, collection
+from coda.conditioning import PROFILES, features
 from coda.data import Run, Settings, prepare, read_json, save, sha
 from coda.evaluation import report
 
@@ -47,7 +48,8 @@ def test_profiles():
         assert settings.train == 4 * settings.validation
 
 
-def test_collection_resume_fit_and_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("method", ["family", "mc_w1"])
+def test_collection_resume_fit_and_replay(tmp_path, monkeypatch, method):
     runtime = Runtime()
     monkeypatch.setattr(collection, "make_adapter", lambda *args: runtime)
     monkeypatch.setattr(collection, "scorer", lambda *args: Scorer())
@@ -58,7 +60,11 @@ def test_collection_resume_fit_and_replay(tmp_path, monkeypatch):
         prompts, {"annotations": [dict(id=i, image_id=i, caption=f"prompt {i}") for i in range(6)]}
     )
     config = tmp_path / "config.json"
-    save(config, vars(Settings("sana", "euler", 4, 2, 1, 2, [17, 42], steps=5)))
+    settings = Settings("sana", "euler", 4, 2, 1, 2, [17, 42], steps=5)
+    opts = vars(settings).copy()
+    if method == "mc_w1":
+        opts["references"] = dict(method=method, targets=512, candidates=128)
+    save(config, opts)
     prepare(tmp_path, config, prompts)
     run = Run(tmp_path)
     assert len({r["image_id"] for r in run.records}) == 5
@@ -68,11 +74,30 @@ def test_collection_resume_fit_and_replay(tmp_path, monkeypatch):
     collection.score(run, assets)
     first = collection.train(run, "cpu")
     checkpoint = sha(run.policy_path())
+    history = read_json(tmp_path / "fit/policy/history.json")
+    selection = read_json(tmp_path / "fit/selected.json")
+    assert [item["step"] for item in history] == [3, 5]
+    assert [item["coefficient"] for item in history] == [0, 0.05]
+    assert selection["bc"] == history[0]
+    assert selection["used_bc"] == (history[1]["objective"] <= history[0]["objective"])
+    assert selection["gain_over_bc"] >= 0
+    for item in history:
+        assert item["objective"] == 0.05 * item["score"] - item["kl"]
+    for name in ("policy", "surrogate"):
+        data = torch.load(tmp_path / "fit" / f"{name}.pt", weights_only=True)
+        assert data["mean"].shape == data["scale"].shape == (PROFILES["sana"].width,)
+        assert data["state"]["condition.0.weight"].shape == (128, PROFILES["sana"].width)
+    assert run.manifest["references"]["method"] == method
     collection.train(run, "cpu")
     assert sha(run.policy_path()) == checkpoint
     replay = CODAPolicy.from_pretrained(run.policy_path())
     args = (np.ones(2304), torch.ones(1, 32, 16, 16), "euler", 4)
     np.testing.assert_array_equal(first(*args)[0], replay(*args)[0])
+    raw = torch.from_numpy(features("sana", *args))
+    standardized = (raw - replay.mean) / replay.scale
+    with torch.inference_mode():
+        expected = replay.net(standardized[None])[0].numpy()
+    np.testing.assert_array_equal(expected, replay(*args)[0])
     with pytest.raises(ValueError):
         replay(args[0], args[1], "ipndm_v", 4)
     collection.collect(run, assets, test=True, device="cpu")
@@ -87,3 +112,46 @@ def test_collection_resume_fit_and_replay(tmp_path, monkeypatch):
     save(path, record)
     with pytest.raises(ValueError, match="unpaired"):
         collection.train(run, "cpu")
+
+
+def test_fit_cadence_and_replay(tmp_path, monkeypatch):
+    from coda import training
+    from coda.training import Table, fit
+
+    # Inspect the actual optimization gradients independently of the logged coefficient.
+    refinement_weights = []
+    terms = training.policy_terms
+
+    def track_refinement(*args):
+        kl, score = terms(*args)
+        if score.requires_grad:
+            score.register_hook(lambda grad: refinement_weights.append(-grad.item()))
+        return kl, score
+
+    monkeypatch.setattr(training, "policy_terms", track_refinement)
+    settings = Settings("sana", "euler", 4, 2, 1, 1, [7], steps=50)
+    torch.manual_seed(7)
+    width = PROFILES["sana"].width
+
+    def table(n):
+        return Table(torch.randn(n, width), torch.randn(n, 8, 64).softmax(-1), torch.randn(n, 8))
+
+    args = table(2), table(1), settings, tmp_path
+    binding = dict(manifest="example", evidence="example")
+    policy = fit(*args, **binding)
+    assert refinement_weights == pytest.approx([settings.eta] * 20)
+    records = read_json(tmp_path / "policy/history.json")
+    assert [r["step"] for r in records] == [30, 40, 50]
+    assert [r["coefficient"] for r in records] == [0, 0.05, 0.05]
+    assert all(r["objective"] == 0.05 * r["score"] - r["kl"] for r in records)
+    chosen = read_json(tmp_path / "selected.json")
+    assert chosen["policy_schedule"] == "bc60_fixed_eta40"
+    assert chosen["policy"] == max(records, key=lambda r: r["objective"])
+    saved = torch.load(tmp_path / "surrogate.pt", weights_only=True)
+    assert saved["nfe"] == 4
+    with pytest.raises(ValueError, match="settings changed"):
+        fit(*args, manifest="changed", evidence="example")
+    replay = fit(*args, **binding)
+    inputs = (np.zeros(2304), torch.randn(1, 32, 16, 16), "euler", 4)
+    for a, b in zip(policy(*inputs), replay(*inputs), strict=True):
+        np.testing.assert_array_equal(a, b)

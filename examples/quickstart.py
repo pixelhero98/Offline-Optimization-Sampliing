@@ -9,23 +9,24 @@ import torch
 from coda import CODAPolicy
 from coda.conditioning import features
 from coda.data import Settings
-from coda.references import STRATA, reference_group, references
+from coda.references import STRATA, family_references, reference_group
 from coda.training import Table, fit
 
 
 def main():
     torch.manual_seed(7)
     torch.set_num_threads(2)
-    pool = references()
+    settings = Settings("sana", "euler", 4, 8, 2, 1, [7], steps=20)
+    pool = family_references()
     samples = []
     for index in range(10):
         text = torch.randn(2304).numpy()
         noise = torch.randn(1, 32, 16, 16)
         condition = features("sana", text, noise, "euler", 4)
-        ids = {key: index % len(pool[key]) for key in STRATA}
+        ids = {name: index % len(pool[name]) for name in STRATA}
         masses = reference_group(pool, ids, 4)
         # A known reward prefers a different allocation center for each input.
-        center = 0.5 + 0.2 * np.tanh(text[0] + noise[0, 0, 0, 0].item())
+        center = 0.5 + 0.2 * np.tanh(text[0] + noise[0, 0, :2, :2].mean().item())
         rewards = -np.square(masses @ ((np.arange(64) + 0.5) / 64) - center)
         samples.append((condition, masses, rewards))
 
@@ -37,7 +38,6 @@ def main():
             )
         )
 
-    settings = Settings("sana", "euler", 4, 8, 2, 1, [7], steps=20)
     with TemporaryDirectory() as directory:
         output = Path(directory)
         fit(

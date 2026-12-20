@@ -11,16 +11,22 @@ python -m pip install .
 python examples/quickstart.py
 ```
 
-The [example](examples/quickstart.py) creates a numerical reward on synthetic inputs, fits both networks for 20 steps each, reloads the selected policy and prints its five Euler nodes. It needs only the core package and runs offline after installation.
+The [example](examples/quickstart.py) uses the default family references and a numerical reward on synthetic inputs. It fits both networks for 20 steps each, reloads the selected policy and prints its five Euler nodes. It needs only the core package and runs offline after installation.
 
 ## How it works
 
-1. **Collect paired references.** For each prompt and seed, reuse one latent across eight allocations. Keep uniform and rotate seven profiles covering early, late, U-shaped, middle and asymmetric densities. Farthest-point sampling in 1-Wasserstein distance spreads out the candidates within each family.
-2. **Fit a scalar surrogate.** Subtract the mean reward of the other seven references from each reward. Train a Transformer with within-group pairwise ranking and Huber regression. Select its checkpoint and Gibbs temperature by validation mixture regret.
+1. **Collect paired references.** Use uniform plus one density from each of seven geometric families. Rotate the references across prompts and reuse the same starting latent for every density in a prompt–seed group.
+2. **Fit a scalar surrogate.** Subtract the mean reward of the other references in the group from each reward. Train a Transformer with within-group pairwise ranking and Huber regression. Select its checkpoint and Gibbs temperature by validation mixture regret.
 3. **Fit the policy.** Form a Gibbs-weighted mean of the reference bin masses. Minimize forward KL from this anchor to the policy, with a refinement term differentiated through the frozen surrogate. Inference needs only the selected policy.
 4. **Evaluate paired samples.** Compare CODA and uniform using identical initial noise on held-out prompts. Report paired differences and 95% bootstrap intervals by resampling whole prompts with all their seeds.
 
-Both networks use two pre-normalized Transformer layers, width 128, four attention heads and a 256-wide feed-forward block. The supplied configurations use 2,000 steps per network. Refinement starts after 60% of policy training and reaches 0.05 at the last step. Selection maximizes the validation surrogate score among eligible checkpoints within 15% of the minimum validation KL.
+All supplied image and video configurations use **family sampling**. To select references by unconstrained expected Wasserstein distance instead, pass `--reference-method mc_w1` to `coda prepare`. See [reference design](docs/workflows.md#reference-design) for sampling budgets and small grid spaces.
+
+The surrogate and policy use the same [dimension-matched average pooling](docs/workflows.md#initial-noise-conditioning) of the starting latent. CODA fits normalization on training groups and balances the text and noise blocks before combining them with the solver and evaluation budget.
+
+Both networks use two pre-normalized Transformer layers, width 128, four attention heads and a 256-wide feed-forward block. The supplied configurations use 2,000 steps per network. The policy learns the anchor by behavior cloning (BC) for 1,200 steps (60%), then refines for 800 steps (40%) at fixed `eta = 0.05`.
+
+Selection starts with the BC checkpoint. Every 10 steps through step 2,000, CODA evaluates the same validation objective, `0.05 × mean normalized surrogate score − mean forward KL`. Only a strict improvement replaces the current best checkpoint. If no refinement improves on BC, CODA deploys BC.
 
 ## Experiments
 

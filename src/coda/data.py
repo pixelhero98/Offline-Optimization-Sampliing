@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 
 from .conditioning import PROFILES
-from .references import STRATA, reference_group, references
+from .references import STRATA, ReferenceConfig, reference_group, references
 
 SPLITS = ("train", "validation", "test")
 
@@ -156,25 +156,48 @@ def select_prompts(settings, source):
             raise ValueError(f"Insufficient disjoint prompts in {split}")
 
 
-def prepare(run, config, prompts):
-    settings = Settings(**read_json(config))
-    pool = references()
+def prepare(run, config, prompts, *, reference_method=None):
+    options = read_json(config)
+    reference_options = options.pop("references", {})
+    if reference_method == "family":
+        reference_options = {"method": "family"}
+    elif reference_method is not None:
+        reference_options["method"] = reference_method
+    settings = Settings(**options)
+    path = run / "manifest.json"
+    previous = read_json(path) if path.exists() else None
+    spec = ReferenceConfig(**reference_options)
+    manifest = dict(
+        settings=asdict(settings),
+        prompts_sha256=sha(prompts),
+        references=asdict(spec) if spec.method == "mc_w1" else {"method": "family"},
+        pooled_shape=list(PROFILES[settings.backbone].pooled_shape),
+    )
+    if previous is not None and any(previous.get(k) != v for k, v in manifest.items()):
+        raise ValueError("Choose a separate run directory for a different experiment")
     records = list(select_prompts(settings, read_json(prompts)))
+    pool, menus = references(settings.nfe, settings.train, settings.seed, spec)
     counters = dict.fromkeys(SPLITS, 0)
     for row in records:
         split = row["split"]
-        row["refs"] = {
-            name: (counters[split] + identifier(split + name)) % len(pool[name]) for name in STRATA
-        }
-        reference_group(pool, row["refs"], settings.nfe)
+        if split == "test":
+            row["refs"] = {"uniform": 0}
+        elif menus is None:
+            row["refs"] = {
+                name: (counters[split] + identifier(split + name)) % len(pool[name])
+                for name in STRATA
+            }
+        else:
+            choices = menus[split]
+            row["refs"] = choices[counters[split] % len(choices)]
+        if split != "test":
+            reference_group(pool, row["refs"], settings.nfe)
         counters[split] += 1
-    manifest = dict(
-        settings=asdict(settings), records=records, pool=pool, prompts_sha256=sha(prompts)
-    )
-    path = run / "manifest.json"
-    if path.exists() and read_json(path) != manifest:
+    manifest.update(records=records, pool=pool)
+    if previous is not None and previous != manifest:
         raise ValueError("Choose a separate run directory for a different experiment")
-    save(path, manifest)
+    if previous is None:
+        save(path, manifest)
 
 
 class Run:
@@ -184,6 +207,9 @@ class Run:
         self.manifest = read_json(path)
         self.digest = sha(path)
         self.settings = Settings(**self.manifest["settings"])
+        profile = PROFILES[self.settings.backbone]
+        if self.manifest.get("pooled_shape") != list(profile.pooled_shape):
+            raise ValueError("Run conditioning does not match the backbone. Prepare a new run.")
         self.records = self.manifest["records"]
         for key in ("prompt_id", "prompt", "image_id"):
             values = [canonical(str(r[key])) for r in self.records if key in r]

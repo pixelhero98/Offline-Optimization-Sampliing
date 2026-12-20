@@ -14,13 +14,6 @@ def loo(rewards):
     return rewards - (rewards.sum(-1, keepdims=True) - rewards) / (count - 1)
 
 
-def predict_references(surrogate, conditions, masses):
-    count = masses.size(1)
-    return surrogate(conditions.repeat_interleave(count, 0), masses.flatten(0, 1)).reshape(
-        -1, count
-    )
-
-
 def surrogate_loss(predicted, targets):
     left, right = torch.triu_indices(targets.size(1), targets.size(1), 1, device=targets.device)
     sign = (targets[:, left] - targets[:, right]).sign()
@@ -39,10 +32,7 @@ def mixture_regret(predicted, rewards, temperature):
 def anchors(surrogate, conditions, masses, scale, temperature):
     """Use raw utility units for the Gibbs tilt and fitted units for refinement."""
     predictions = torch.cat(
-        [
-            predict_references(surrogate, c, m)
-            for c, m in zip(conditions.split(40), masses.split(40), strict=True)
-        ]
+        [surrogate(c, m) for c, m in zip(conditions.split(40), masses.split(40), strict=True)]
     )
     weights = (predictions * scale / temperature).double().softmax(-1)
     anchor = (weights.unsqueeze(-1) * masses.double()).sum(1)
