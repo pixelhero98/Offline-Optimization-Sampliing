@@ -24,9 +24,9 @@ All supplied image and video configurations use **family sampling**. To select r
 
 The surrogate and policy use the same [dimension-matched average pooling](docs/workflows.md#initial-noise-conditioning) of the starting latent. CODA fits normalization on training groups and balances the text and noise blocks before combining them with the solver and evaluation budget.
 
-Both networks use two pre-normalized Transformer layers, width 128, four attention heads and a 256-wide feed-forward block. The supplied configurations use 2,000 steps per network. The policy learns the anchor by behavior cloning (BC) for 1,200 steps (60%), then refines for 800 steps (40%) at fixed `eta = 0.05`.
+Both networks use two pre-normalized Transformer layers, width 128, four attention heads and a 256-wide feed-forward block. The supplied configurations use 2,000 steps per network. During 1,200 steps of behavior cloning (BC), CODA checks forward KL on validation groups every 10 steps. It restores the **lowest validation KL** checkpoint with its optimizer and random states, then runs 800 refinement updates at fixed `eta = 0.05`.
 
-CODA scores the BC checkpoint and every subsequent 10th step using `selection_eta × mean normalized surrogate score − mean forward KL`. The selection weight defaults to 0.05 independently of training `eta`. When comparing different refinement strengths, vary `eta` and keep `selection_eta` fixed. Only a strict improvement replaces the current best checkpoint.
+CODA compares the selected BC policy with every tenth refinement checkpoint using `selection_eta × mean normalized surrogate score − mean forward KL`. The selection weight defaults to 0.05 independently of training `eta`. When comparing different refinement strengths, vary `eta` and keep `selection_eta` fixed. Only a strict improvement replaces BC. See [checkpoint selection](docs/workflows.md#validation-and-checkpoint-selection) for the two selection rules and saved histories.
 
 ## Experiments
 

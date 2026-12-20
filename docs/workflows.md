@@ -147,17 +147,17 @@ The surrogate receives a token for each density bin with its log mass, center an
 
 ## Validation and checkpoint selection
 
-The first 60% of policy updates minimize forward KL to clone the anchor. The remaining 40% use the full configured `eta` from the first refinement update. Setting `eta` to zero trains a BC policy for the full run.
-
-CODA evaluates the BC checkpoint at step 1,200 and 80 refinement checkpoints from 1,210 to 2,000. Shorter runs also include the BC boundary and final step. Every checkpoint uses the objective `selection_eta × mean normalized surrogate score − mean KL(anchor || policy)`. The highest objective wins and ties favor the earlier checkpoint. BC is retained unless a refinement strictly improves it.
+1. **Choose the BC policy by validation loss.** For the first 60% of policy updates, CODA minimizes forward KL from the density anchor to the policy. It measures mean forward KL across validation groups every 10 updates and at the end of BC. The earliest checkpoint with the lowest validation KL wins. With 2,000 total updates this evaluates steps 10 through 1,200. Setting `eta` to zero uses the entire budget for BC and deploys the minimum-KL checkpoint.
+2. **Refine from the selected BC policy.** CODA restores its weights, AdamW moments and step counters, and CPU and CUDA random states. The full remaining budget of 800 updates uses the configured `eta` from the first refinement update. The first refinement checkpoint is labeled 1,210 even if BC selected step 300. These labels count total updates spent, including the BC search.
+3. **Compare refinement against BC.** CODA scores the selected BC policy and every tenth refinement update, including the final update. The objective is `selection_eta × mean normalized surrogate score − mean KL(anchor || policy)`. The highest objective wins. Ties retain BC or the earliest winning refinement. The default schedule yields one BC candidate and 80 refinement candidates.
 
 The validation weight `selection_eta` defaults to 0.05 independently of `eta`. For a sweep, use the same validation groups, frozen surrogate and selection weight for every run. For example, setting `eta` to 0.2 while leaving `selection_eta` at 0.05 weights the score by 0.2 in refinement and by 0.05 in validation, including for BC.
 
-In `fit/policy/history.json`, `coefficient` records the training weight at that step and `objective` records the validation criterion. The selected checkpoint, BC baseline, `training_eta`, validation `objective_weight`, gain over BC and `used_bc` flag are in `fit/selected.json`.
+`fit/bc/history.json` records all BC validation losses. `fit/bc/best.pt` holds the selected state. `fit/policy/history.json` starts with that one BC candidate, followed by refinement candidates. Each row records the training `coefficient` and validation `objective`. In `fit/selected.json`, `bc_budget` is the number of BC updates spent, `bc.step` identifies the selected BC checkpoint, and `used_bc` reports whether that policy won the final comparison.
 
 ## Artifacts and recovery
 
 - Run one stage at a time in each run directory. Collection saves each media file with its initial latent hash, masses, decoded grid, executed times and forward counts. A completed comparison group has a `scores.json` file.
 - Repeating a stage validates existing records before reuse. Keep model snapshots, environments and asset JSON fixed. CODA hashes the asset file itself. Replacing model weights under an existing path requires a new run.
-- Fitting writes progress every 100 steps and at the final step. Resume with the original device type. Keep `fit/policy.pt` for standalone inference. It includes the input normalization. Test collection also checks `fit/selected.json` against the policy and manifest.
+- Fitting writes progress every 100 steps and at the end of each phase. Resume with the original device type. Earlier fits that used a fixed BC endpoint require a fresh fit directory. Keep `fit/policy.pt` for standalone inference. It includes the input normalization. Test collection also checks `fit/selected.json` against the policy and manifest.
 - `report.json` contains CODA minus uniform differences and 95% percentile intervals for per-sample metrics, using 10,000 bootstrap draws over prompts. Each draw keeps both seeds together. The VBench aggregate uses its own dimension weights. `observations.jsonl` preserves the per-sample evidence.

@@ -142,13 +142,19 @@ def test_fit_cadence_and_replay(tmp_path, monkeypatch):
     policy = fit(*args, **binding)
     assert refinement_weights == pytest.approx([settings.eta] * 20)
     records = read_json(tmp_path / "policy/history.json")
-    assert [r["step"] for r in records] == [30, 40, 50]
+    bc_history = read_json(tmp_path / "bc/history.json")
+    assert [r["step"] for r in bc_history] == [10, 20, 30]
+    best = min(bc_history, key=lambda r: r["kl"])
+    assert [r["step"] for r in records] == [best["step"], 40, 50]
+    assert records[0]["kl"] == best["kl"]
     assert [r["coefficient"] for r in records] == [0, 0.2, 0.2]
     assert all(r["objective"] == 0.05 * r["score"] - r["kl"] for r in records)
     chosen = read_json(tmp_path / "selected.json")
     assert chosen["training_eta"] == 0.2
     assert chosen["objective_weight"] == 0.05
     assert chosen["policy_schedule"] == "bc60_fixed_eta40"
+    assert chosen["bc_selection"] == "minimum_validation_kl"
+    assert chosen["bc_budget"] == 30
     assert chosen["policy"] == max(records, key=lambda r: r["objective"])
     saved = torch.load(tmp_path / "surrogate.pt", weights_only=True)
     assert saved["nfe"] == 4

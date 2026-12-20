@@ -1,6 +1,7 @@
 """Two-stage offline training with validation-only checkpoint selection."""
 
 import math
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,22 +80,40 @@ def write_weights(path, value):
         torch.save(value, temp)
 
 
-def optimize(folder, model, steps, loss, validate, interval, *, extra_step=None):
-    """Resume from the last complete update, including the matching random streams."""
+def optimize(
+    folder, model, steps, loss, validate, interval, *, track_bc=False, initial=None, offset=0
+):
+    """Run one phase. A saved progress file takes precedence over the initial state."""
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     device = next(model.parameters()).device
     progress = folder / "progress.pt"
     history = []
-    start = 1
+    start = offset + 1
+    best = None
+    saved = initial
     if progress.exists():
         saved = torch.load(progress, map_location="cpu", weights_only=True)
-        model.load_state_dict(saved["model"])
-        optimizer.load_state_dict(saved["optimizer"])
         history = saved["history"]
         start = saved["step"] + 1
+        best = saved.get("best")
+    if saved is not None:
+        model.load_state_dict(saved["model"])
+        # CPU optimizer tensors may alias the source. Keep a shared BC state reusable.
+        optimizer.load_state_dict(deepcopy(saved["optimizer"]))
         torch.set_rng_state(saved["rng"])
         if device.type == "cuda":
             torch.cuda.set_rng_state(saved["cuda_rng"], device)
+
+    def snapshot():
+        state = dict(
+            model=model.state_dict(),
+            optimizer=optimizer.state_dict(),
+            rng=torch.get_rng_state(),
+        )
+        if device.type == "cuda":
+            state["cuda_rng"] = torch.cuda.get_rng_state(device)
+        return state
+
     for step in range(start, steps + 1):
         model.train()
         optimizer.zero_grad(set_to_none=True)
@@ -103,24 +122,24 @@ def optimize(folder, model, steps, loss, validate, interval, *, extra_step=None)
             raise ValueError(f"Nonfinite objective at step {step}")
         value.backward()
         optimizer.step()
-        if step % interval == 0 or step == steps or step == extra_step:
+        if (step - offset) % interval == 0 or step == steps:
             model.eval()
             with torch.no_grad():
                 entries = validate(step)
-            if entries:
+            if track_bc:
+                (row,) = entries
+                if not math.isfinite(row["kl"]):
+                    raise ValueError("Nonfinite BC validation KL")
+                if best is None or row["kl"] < best["record"]["kl"]:
+                    # state_dict tensors otherwise keep changing with the live optimizer.
+                    best = dict(record=row, **deepcopy(snapshot()))
+            elif entries:
                 write_weights(folder / f"{step}.pt", model.state_dict())
-                history.extend(entries)
+            history.extend(entries)
         if step % 100 == 0 or step == steps:
-            state = dict(
-                model=model.state_dict(),
-                optimizer=optimizer.state_dict(),
-                history=history,
-                step=step,
-                rng=torch.get_rng_state(),
-            )
-            if device.type == "cuda":
-                state["cuda_rng"] = torch.cuda.get_rng_state(device)
-            write_weights(progress, state)
+            write_weights(progress, dict(**snapshot(), history=history, step=step, best=best))
+    if track_bc:
+        write_weights(folder / "best.pt", best)
     return history
 
 
@@ -129,6 +148,70 @@ def restore(folder, model, selected):
         torch.load(folder / f"{selected['step']}.pt", weights_only=True, map_location="cpu")
     )
     model.eval()
+
+
+def fit_bc(policy, train_targets, val_targets, steps, folder):
+    """Choose the earliest minimum validation KL and retain the matching training state."""
+
+    def kl(targets):
+        conditions, anchor = targets[:2]
+        return density_kl(anchor, policy(conditions)).mean()
+
+    def validate(step):
+        return [dict(step=step, kl=kl(val_targets).item())]
+
+    history = optimize(
+        folder, policy, steps, lambda step: kl(train_targets), validate, 10, track_bc=True
+    )
+    save(folder / "history.json", history)
+    return torch.load(folder / "best.pt", map_location="cpu", weights_only=True)
+
+
+def refine_policy(policy, teacher, train_targets, val_targets, settings, bc, folder):
+    """Start from the selected BC state and compare it with the refinement checkpoints."""
+    budget = bc_steps(settings.steps, settings.eta)
+
+    def loss(step):
+        kl, score = policy_terms(policy, teacher, train_targets)
+        return kl - settings.eta * score
+
+    def evaluate(step, coefficient):
+        kl, score = policy_terms(policy, teacher, val_targets)
+        return dict(
+            step=step,
+            kl=kl.item(),
+            score=score.item(),
+            coefficient=coefficient,
+            objective=settings.selection_eta * score.item() - kl.item(),
+        )
+
+    policy.load_state_dict(bc["model"])
+    policy.eval()
+    with torch.no_grad():
+        baseline = evaluate(bc["record"]["step"], 0.0)
+    history = [baseline]
+    if budget < settings.steps:
+        # Count the full refinement budget even when the best BC step was early.
+        history.extend(
+            optimize(
+                folder,
+                policy,
+                settings.steps,
+                loss,
+                lambda step: [evaluate(step, settings.eta)],
+                10,
+                initial=bc,
+                offset=budget,
+            )
+        )
+    selected = select_policy(history)
+    if selected is baseline:
+        policy.load_state_dict(bc["model"])
+        policy.eval()
+    else:
+        restore(folder, policy, selected)
+    save(folder / "history.json", history)
+    return selected, baseline
 
 
 def fit(
@@ -155,6 +238,7 @@ def fit(
         settings=vars(settings),
         policy_selection="validation_objective",
         policy_schedule="bc60_fixed_eta40",
+        bc_selection="minimum_validation_kl",
     )
     if previous is not None and previous != binding:
         raise ValueError("Training evidence or settings changed on resume")
@@ -205,37 +289,11 @@ def fit(
     val_targets = anchors(teacher, vx, validation.masses, reward_scale, chosen["temperature"])
     torch.manual_seed(settings.seed + 1)
     policy = DeterministicPolicy(config).to(device)
-    bc_step = bc_steps(settings.steps, settings.eta)
-
-    def policy_loss(step):
-        if step <= bc_step:
-            conditions, anchor = train_targets[:2]
-            return density_kl(anchor, policy(conditions)).mean()
-        kl, score = policy_terms(policy, teacher, train_targets)
-        return kl - settings.eta * score
-
-    def policy_validation(step):
-        if step < bc_step:
-            return []
-        kl, score = policy_terms(policy, teacher, val_targets)
-        # Keep BC and all refinement runs on the same scale when sweeping training eta.
-        return [
-            dict(
-                step=step,
-                kl=kl.item(),
-                score=score.item(),
-                coefficient=0.0 if step == bc_step else settings.eta,
-                objective=settings.selection_eta * score.item() - kl.item(),
-            )
-        ]
-
-    policy_dir = folder / "policy"
-    history = optimize(
-        policy_dir, policy, settings.steps, policy_loss, policy_validation, 10, extra_step=bc_step
+    budget = bc_steps(settings.steps, settings.eta)
+    bc = fit_bc(policy, train_targets, val_targets, budget, folder / "bc")
+    selected, baseline = refine_policy(
+        policy, teacher, train_targets, val_targets, settings, bc, folder / "policy"
     )
-    selected = select_policy(history)
-    restore(policy_dir, policy, selected)
-    save(policy_dir / "history.json", history)
     artifact = folder / "policy.pt"
     write_weights(
         artifact,
@@ -260,11 +318,13 @@ def fit(
             surrogate=chosen,
             policy=selected,
             policy_schedule=binding["policy_schedule"],
-            bc=history[0],
+            bc_selection=binding["bc_selection"],
+            bc_budget=budget,
+            bc=baseline,
             training_eta=settings.eta,
             objective_weight=settings.selection_eta,
-            gain_over_bc=selected["objective"] - history[0]["objective"],
-            used_bc=selected["step"] == bc_step,
+            gain_over_bc=selected["objective"] - baseline["objective"],
+            used_bc=selected == baseline,
             reward_scale=reward_scale,
         ),
     )
